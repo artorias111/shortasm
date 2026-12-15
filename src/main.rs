@@ -1,48 +1,70 @@
 mod cli;
+// mod count;
+mod contig;
+mod graph;
 mod kmer;
 
 use clap::Parser;
 use cli::Args;
-use needletail::{Sequence, parse_fastx_file};
-use std::collections::HashMap;
-use std::str;
-
-fn count_kmers(file: &str, kmer_size: u8) -> anyhow::Result<HashMap<String, usize>> {
-    let mut reader = parse_fastx_file(file)?;
-    let mut kmer_count = HashMap::new();
-
-    while let Some(record) = reader.next() {
-        let seqrec = record?;
-        let seq_norm = seqrec.normalize(false);
-        let rc = seq_norm.reverse_complement();
-
-        // store canonical k-mers
-        for (_, kmer, _) in seq_norm.canonical_kmers(kmer_size, &rc) {
-            let kmer_str = str::from_utf8(kmer)?.to_string();
-            *kmer_count.entry(kmer_str).or_insert(0) += 1;
-        }
-    }
-
-    Ok(kmer_count)
-}
+use graph::Graph;
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    if args.kmer % 2 == 0 || args.kmer > 31 {
-        anyhow::bail!("k must be odd and at most 31, got {}", args.kmer);
+    if args.kmer % 2 == 0 || args.kmer < 3 || args.kmer > 31 {
+        anyhow::bail!("k must be odd, between 3 and 31, got {}", args.kmer);
     }
+    let k = args.kmer as usize;
 
     println!(
         "Your short reads file is {}, and your k-mer size is {}",
         args.reads, args.kmer
     );
 
-    let kmer_count = count_kmers(&args.reads, args.kmer)?;
+    let counts = graph::count_kmers(&args.reads, k)?;
+    let solid = graph::solid_kmers(&counts, args.min_count);
+    println!(
+        "distinct k-mers: {}, solid (count >= {}): {}",
+        counts.len(),
+        args.min_count,
+        solid.len()
+    );
 
-    for (kmer, count) in kmer_count.iter().take(10) {
-        println!("{kmer} : {count}");
+    let mut g = Graph::from_solid(&solid, k);
+    println!(
+        "graph: {} nodes, {} edges (both strands)",
+        g.nodes().len(),
+        g.edge_count()
+    );
+
+    let tips = g.remove_tips(k);
+    println!("removed {tips} tip edges");
+
+    let paths = contig::maximal_non_branching_paths(&g);
+    let paths = contig::drop_rc_duplicates(paths, g.node_len);
+    let mut contigs = Vec::new();
+    for path in &paths {
+        contigs.push(contig::path_to_seq(path, g.node_len));
     }
+    contigs.sort_by_key(|seq| seq.len());
+    contigs.reverse();
+
+    let mut lengths = Vec::new();
+    let mut total = 0;
+    for seq in &contigs {
+        lengths.push(seq.len());
+        total += seq.len();
+    }
+    println!(
+        "contigs: {}, total length: {}, longest: {}, N50: {}",
+        contigs.len(),
+        total,
+        lengths.first().unwrap_or(&0),
+        contig::n50(&lengths)
+    );
+
+    contig::write_fasta(&contigs, &args.out)?;
+    println!("wrote {}", args.out);
 
     Ok(())
 }
