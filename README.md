@@ -1,5 +1,5 @@
 # shortasm
-Create De Bruijn assembly graphs out of any short reads. MVP short read assembler, single thread, follows the logic of the Coursera Genome Sequencing course.
+Create De Bruijn assembly graphs out of any short reads. An MVP short read assembler. 
 
 
 #### How it works
