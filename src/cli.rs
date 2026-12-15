@@ -12,4 +12,12 @@ pub struct Args {
     /// k-mer size
     #[arg(short, long, default_value_t = 31)]
     pub kmer: u8,
+
+    /// Minimum count for a k-mer to be kept (solid k-mers)
+    #[arg(short, long, default_value_t = 2)]
+    pub min_count: u32,
+
+    /// Output contigs FASTA
+    #[arg(short, long, default_value = "contigs.fa")]
+    pub out: String,
 }

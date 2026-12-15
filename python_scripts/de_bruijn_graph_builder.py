@@ -3,9 +3,10 @@ from read_fastq_gz import FastqProcessor
 
 
 class DeBruijnGraphBuilder:
-    def __init__(self, reads_file, kmer_length=6):
+    def __init__(self, reads_file, kmer_length=6, min_count=1):
         self.reads_file = reads_file
         self.kmer_length = kmer_length
+        self.min_count = min_count
         self.graph = nx.DiGraph()
         self.kmer_counts = {}
         
@@ -53,19 +54,14 @@ class DeBruijnGraphBuilder:
         print(f"Building bidirected de Bruijn graph from {kmer_count_len} k-mers...")
         print("Including both canonical and reverse complement edges for DNA bidirectionality...")
         
-        # Process each k-mer and its reverse complement
+        solid = 0
         for kmer, count in self.kmer_counts.items():
-            # Get the canonical form of the k-mer
+            if count < self.min_count or 'N' in kmer:
+                continue
+            solid += 1
             canonical_kmer = self.get_canonical_kmer(kmer)
-            
-            # Get reverse complement of the k-mer
-            reverse_complement_kmer = self.get_reverse_complement(kmer)
-            
-            # Process canonical k-mer edges
             self._add_kmer_edges(canonical_kmer, count)
-            
-            # Process reverse complement k-mer edges
-            self._add_kmer_edges(reverse_complement_kmer, count)
+        print(f"Solid k-mers (count >= {self.min_count}): {solid}")
     
     def _add_kmer_edges(self, kmer, count):
         """
@@ -253,11 +249,131 @@ class DeBruijnGraphBuilder:
         else:
             print(f"  Reverse edge exists in graph: No")
     
+    def remove_tips(self, max_len):
+        tip_edges = []
+        for node in list(self.graph.nodes()):
+            if self.graph.out_degree(node) == 0 and self.graph.in_degree(node) == 1:
+                tip_edges.extend(self._sink_tip(node, max_len))
+            if self.graph.in_degree(node) == 0 and self.graph.out_degree(node) == 1:
+                tip_edges.extend(self._source_tip(node, max_len))
+        self.graph.remove_edges_from(tip_edges)
+        self.graph.remove_nodes_from(list(nx.isolates(self.graph)))
+        return len(tip_edges)
+
+    def _sink_tip(self, sink, max_len):
+        path = []
+        current = sink
+        while len(path) < max_len:
+            previous = list(self.graph.predecessors(current))[0]
+            path.append((previous, current))
+            if self.graph.out_degree(previous) > 1:
+                return path
+            if self.graph.in_degree(previous) != 1:
+                break
+            current = previous
+        return []
+
+    def _source_tip(self, source, max_len):
+        path = []
+        current = source
+        while len(path) < max_len:
+            following = list(self.graph.successors(current))[0]
+            path.append((current, following))
+            if self.graph.in_degree(following) > 1:
+                return path
+            if self.graph.out_degree(following) != 1:
+                break
+            current = following
+        return []
+
+    def is_one_in_one_out(self, node):
+        return self.graph.in_degree(node) == 1 and self.graph.out_degree(node) == 1
+
+    def maximal_non_branching_paths(self):
+        paths = []
+        used = set()
+        nodes = sorted(self.graph.nodes())
+
+        for v in nodes:
+            if self.is_one_in_one_out(v):
+                continue
+            for w in self.graph.successors(v):
+                path = [v, w]
+                current = w
+                while self.is_one_in_one_out(current):
+                    used.add(current)
+                    current = list(self.graph.successors(current))[0]
+                    path.append(current)
+                paths.append(path)
+
+        for v in nodes:
+            if not self.is_one_in_one_out(v) or v in used:
+                continue
+            cycle = [v]
+            used.add(v)
+            current = list(self.graph.successors(v))[0]
+            while current != v:
+                cycle.append(current)
+                used.add(current)
+                current = list(self.graph.successors(current))[0]
+            cycle.append(v)
+            paths.append(cycle)
+
+        return paths
+
+    def drop_reverse_complement_paths(self, paths):
+        kept = []
+        kept_edges = set()
+        for path in paths:
+            first_rc_edge = (self.get_reverse_complement(path[1]), self.get_reverse_complement(path[0]))
+            if first_rc_edge in kept_edges:
+                continue
+            for i in range(len(path) - 1):
+                kept_edges.add((path[i], path[i + 1]))
+            kept.append(path)
+        return kept
+
+    def path_to_sequence(self, path):
+        seq = path[0]
+        for node in path[1:]:
+            seq += node[-1]
+        return seq
+
+    def assemble(self, out_file):
+        print(f"\n=== Assembly ===")
+        removed = self.remove_tips(self.kmer_length)
+        print(f"Removed {removed} tip edges")
+
+        paths = self.maximal_non_branching_paths()
+        paths = self.drop_reverse_complement_paths(paths)
+        contigs = [self.path_to_sequence(path) for path in paths]
+        contigs.sort(key=len, reverse=True)
+
+        lengths = [len(c) for c in contigs]
+        longest = lengths[0] if lengths else 0
+        print(f"Contigs: {len(contigs)}, total length: {sum(lengths)}, longest: {longest}, N50: {n50(lengths)}")
+
+        with open(out_file, 'w') as f:
+            for i, contig in enumerate(contigs):
+                f.write(f">contig_{i + 1} len={len(contig)}\n{contig}\n")
+        print(f"Wrote {out_file}")
+        return contigs
+
     def get_graph(self):
         return self.graph
     
     def get_kmer_counts(self):
         return self.kmer_counts
+
+
+def n50(lengths):
+    total = sum(lengths)
+    running = 0
+    for length in sorted(lengths, reverse=True):
+        running += length
+        if running * 2 >= total:
+            return length
+    return 0
 
 
 def main():
@@ -270,9 +386,11 @@ def main():
     parser.add_argument('--analyze-kmer', type=str, help="Analyze a specific k-mer and its reverse complement")
     parser.add_argument('--validate', action='store_true', help="Validate bidirected structure")
     parser.add_argument('--demonstrate', action='store_true', help="Demonstrate bidirected nature")
+    parser.add_argument('--min-count', type=int, default=2, help="Minimum k-mer count to keep (solid k-mers)")
+    parser.add_argument('--out', type=str, default="contigs.fa", help="Output contigs FASTA")
     args = parser.parse_args()
     
-    builder = DeBruijnGraphBuilder(args.reads, args.kmer)
+    builder = DeBruijnGraphBuilder(args.reads, args.kmer, args.min_count)
     
     print(f"Processing {args.reads} with k-mer length {args.kmer}")
     print("Building bidirected de Bruijn graph with reverse complement handling...")
@@ -296,6 +414,8 @@ def main():
             print(f"Error: K-mer length must be {args.kmer}, but '{args.analyze_kmer}' has length {len(args.analyze_kmer)}")
     
     builder.print_high_weight_edges(args.threshold)
+
+    builder.assemble(args.out)
     
     print(f"\n=== Journal Entry: Bidirected DNA Implementation ===")
     print("""
